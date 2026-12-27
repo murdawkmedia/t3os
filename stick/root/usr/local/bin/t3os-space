@@ -49,7 +49,11 @@ AGENTS = {"claude", "codex"}  # never stopped by a sweep
 TMUX = "tmux: server"  # not stopped either, because all sessions of this user are in it
 MAIN_PORT = 5999  # the main screen, :99
 HOME = os.path.expanduser("~")
-MAX = 40
+OMARCHY = os.environ.get("T3OS_OMARCHY") == "1"
+SLICE = ("app-" if OMARCHY else "") + "t3os-space-{}.slice"
+MAX = 40  # display numbers, including ones occupied by other programs
+LIMIT = 4 if OMARCHY else MAX
+IDLE = 10 * 60
 KEEP = 30 * 60  # seconds that a screen waits for its session to come back
 KEEP_MAX = 3  # screens that can wait at once. Each one can hold a browser
 
@@ -77,8 +81,14 @@ def in_space(n: int, *argv: str, cwd: str | None = None, unit: str | None = None
     """Starts argv on space n's display, inside its slice. Only the agent's apps have a `unit`."""
     # By default systemd replaces ${VAR} in argv before the program sees it. It also stops
     # an app when its first process ends, and `code .` and `app &` go on without that one.
+    # On Omarchy, Chromium asks systemd over the session bus for a scope of its own. That would
+    # take it out of this slice and its memory limit, so apps here get no session bus.
     subprocess.run(["systemd-run", "--user", "--quiet", "--collect", "--expand-environment=no",
-                    f"--slice=t3os-space-{n}.slice", "-E", f"DISPLAY={display(n)}",
+                    f"--slice={SLICE.format(n)}",
+                    *(["-p", "UnsetEnvironment=WAYLAND_DISPLAY", "--service-type=exec",
+                       "-E", f"CHROME_USER_DATA_DIR={HOME}/.cache/t3os/spaces/{n}/chrome",
+                       "-E", "BROWSER=chromium", "-E", "DBUS_SESSION_BUS_ADDRESS=disabled:"] if OMARCHY else []),
+                    "-E", f"DISPLAY={display(n)}",
                     *([f"--working-directory={cwd}"] if cwd else []),
                     *([f"--unit={unit}", "--property=ExitType=cgroup"] if unit else []),
                     "--", *argv], check=True)
@@ -164,6 +174,12 @@ def stat(pid: int) -> tuple[int, str]:
     return int(fields[1]), fields[19]
 
 
+def is_desktop_server(pid: int) -> bool:
+    """The desktop MCP server starts xdotool and the like on the screen, but outlives the screen."""
+    with open(f"/proc/{pid}/cmdline", "rb") as f:
+        return b"/desktop_mcp.py\0" in f.read()
+
+
 def on_display(n: int, key: str = "", kept: bool = False) -> dict[int, str]:
     """This user's processes outside space n's slice that were started with
     DISPLAY set to its display: pid -> start time. Agents start apps from
@@ -193,7 +209,7 @@ def on_display(n: int, key: str = "", kept: bool = False) -> dict[int, str]:
         try:
             # The space's own X server, window manager, and `launch` apps stop with its slice.
             with open(f"/proc/{pid}/cgroup") as f:
-                if f"/t3os-space-{n}.slice/" in f.read():
+                if f"/{SLICE.format(n)}/" in f.read():
                     continue
             agent = pid
             try:
@@ -205,7 +221,8 @@ def on_display(n: int, key: str = "", kept: bool = False) -> dict[int, str]:
             if not kept and (name(pid) in (TMUX, "timeout") or any(item in envs.get(agent, b"") for item in want)):
                 continue
             parent, found[pid] = stat(pid)
-            while mark and any(item in envs.get(parent, b"") for item in mark) and name(parent) not in AGENTS | {TMUX}:
+            while (mark and any(item in envs.get(parent, b"") for item in mark) and name(parent) not in AGENTS | {TMUX}
+                   and not is_desktop_server(parent)):
                 grand, started = stat(parent)
                 if name(parent) != "timeout":
                     found[parent] = started
@@ -270,6 +287,11 @@ def listens(n: int) -> bool:
 
 def x_runs(n: int) -> bool:
     """The X server of screen n runs. desktop_mcp.py also needs its socket file."""
+    if OMARCHY:  # Xvfb has no VNC listener. A dead server can leave a socket file.
+        try:  # take_back() asks with the lock held, so one stuck screen must not stop the others for long
+            return subprocess.run(["xdpyinfo", "-display", display(n)], capture_output=True, timeout=3).returncode == 0
+        except subprocess.TimeoutExpired:
+            return False
     return listens(n) and os.path.exists(x_socket(n))
 
 
@@ -299,13 +321,37 @@ class Spaces:
         self.live: dict[int, str] = {}  # n -> label
         self.free = dict.fromkeys(range(1, MAX + 1))  # in the order they became free
         self.keys: dict[int, str] = {}  # n -> agent session key
-        self.lock = threading.Lock()
+        self.lock = threading.Condition()
+        self.active: dict[int, tuple[float, socket.socket]] = {}  # last tool call and owning connection
+        self.closing: set[int] = set()  # the connection ended, and the screen neither waits nor is gone yet
         self.shared: set[int] = set()  # the tailnet can reach these
         self.sharing = threading.Lock()  # of two `tailscale serve` at once, one fails
         self.waiting: dict[int, threading.Event] = {}  # n -> ends the wait. The oldest is first
 
+    def make_room(self) -> None:
+        # The owning handler does the cleanup. Wait for it to stop the slice before starting another.
+        while len(self.live) >= LIMIT:
+            if self.closing:
+                n = next(iter(self.closing))
+                if not self.lock.wait_for(lambda: n not in self.closing, timeout=30):
+                    raise RuntimeError(f"space {n} is still shutting down")
+                continue
+            if self.waiting:
+                n = next(iter(self.waiting))
+                self.waiting[n].set()
+            else:
+                n = min(self.active, key=lambda i: self.active[i][0], default=None)
+                if n is None or time.monotonic() - self.active[n][0] < IDLE:
+                    raise RuntimeError(f"all {LIMIT} spaces are in use, none idle for {IDLE // 60} minutes")
+                _, conn = self.active.pop(n)
+                conn.shutdown(socket.SHUT_RDWR)
+            if not self.lock.wait_for(lambda: n not in self.live, timeout=30):
+                raise RuntimeError(f"space {n} is still shutting down")
+
     def create(self, label: str, key: str = "") -> int:
         with self.lock:
+            if OMARCHY:
+                self.make_room()
             n = next((n for n in self.free if not taken(n)), None)
             if n is None:
                 raise RuntimeError(f"all {MAX} spaces are in use")
@@ -322,6 +368,25 @@ class Spaces:
         """Starts the X server and the desktop of screen n, and shares it."""
         # google-chrome looks for this folder and puts the profile of the screen in it.
         os.makedirs(f"{HOME}/.cache/t3os/spaces/{n}", mode=0o700)
+        if OMARCHY:
+            in_space(n, "Xvfb", display(n), "-screen", "0", "1440x900x24", "-nolisten", "tcp", "-noreset")
+            for _ in range(100):
+                if x_runs(n):
+                    break
+                time.sleep(0.1)
+            else:
+                raise RuntimeError(f"Xvfb did not answer on {display(n)}")
+        else:
+            self.start_desktop(n)
+        if re.fullmatch(r"[A-Za-z0-9-]{1,64}", key):
+            with self.lock:  # another screen of the session can open or close now
+                self.keys[n] = key
+                os.makedirs(BY_KEY, mode=0o700, exist_ok=True)
+                with open(f"{BY_KEY}/.{key}", "w") as f:
+                    f.write(display(n) + "\n")
+                os.replace(f"{BY_KEY}/.{key}", f"{BY_KEY}/{key}")
+
+    def start_desktop(self, n: int) -> None:
         gpu = sorted(glob.glob("/dev/dri/renderD*"))[:1]
         in_space(n, "Xvnc", display(n), "-geometry", "1440x900", "-depth", "24", "-localhost",
                  "-rfbport", str(port(n)), "-SecurityTypes", "VncAuth",
@@ -338,16 +403,11 @@ class Spaces:
         in_space(n, "/usr/local/lib/t3os/panel", "agent")
         self.shared.add(n)
         self.share()
-        if re.fullmatch(r"[A-Za-z0-9-]{1,64}", key):
-            with self.lock:  # another screen of the session can open or close now
-                self.keys[n] = key
-                os.makedirs(BY_KEY, mode=0o700, exist_ok=True)
-                with open(f"{BY_KEY}/.{key}", "w") as f:
-                    f.write(display(n) + "\n")
-                os.replace(f"{BY_KEY}/.{key}", f"{BY_KEY}/{key}")
 
     def share(self) -> None:
         """Makes `tailscale serve` match the open screens. The next call repeats what fails."""
+        if OMARCHY:
+            return
         with self.sharing:
             status = tailscale_serve("status", "--json")
             if not status:
@@ -370,7 +430,7 @@ class Spaces:
                     os.remove(f.name)
         # Before the X server and before n is free, so a new space never gets them.
         sweep(n, key)
-        subprocess.run(["systemctl", "--user", "stop", f"t3os-space-{n}.slice"], capture_output=True)
+        subprocess.run(["systemctl", "--user", "stop", SLICE.format(n)], capture_output=True)
         self.shared.discard(n)
         self.share()
         shutil.rmtree(f"{HOME}/.cache/t3os/spaces/{n}", ignore_errors=True)
@@ -378,14 +438,19 @@ class Spaces:
             os.remove(x_socket(n))
         with self.lock:
             self.live.pop(n, None)
+            self.closing.discard(n)
             self.free[n] = None  # last in line, because a script can still have this DISPLAY
+            self.lock.notify_all()
 
     def release(self, n: int) -> None:
         """The connection of screen n ended. T3 Code ends an agent after Stop, and after 2
         minutes with nothing to do, and the next message starts it again with the same key.
         So wait for that before the screen goes."""
+        with self.lock:
+            evicted = OMARCHY and self.active.pop(n, None) is None
+            self.closing.add(n)
         with contextlib.suppress(OSError):  # with a full disk, the screen closes now
-            if n in self.keys and x_runs(n) and not self.wait(n, f"{BY_KEY}/{self.keys[n]}"):
+            if not evicted and n in self.keys and x_runs(n) and not self.wait(n, f"{BY_KEY}/{self.keys[n]}"):
                 return
         self.destroy(n)
 
@@ -401,6 +466,8 @@ class Spaces:
                 if f.read() == f"{display(n)}\n":  # not of a second agent with the same session
                     os.remove(path)
             wait = self.waiting[n] = threading.Event()
+            self.closing.discard(n)
+            self.lock.notify_all()
             for oldest in list(self.waiting.values())[:-KEEP_MAX]:
                 oldest.set()
         wait.wait(KEEP)
@@ -408,6 +475,7 @@ class Spaces:
             if self.waiting.get(n) is not wait:
                 return False
             del self.waiting[n]
+            self.closing.add(n)
             os.remove(f"{path}.{n}")
         return True
 
@@ -415,6 +483,8 @@ class Spaces:
         """A screen that waits for this session. One with a dead X server closes instead."""
         with self.lock:
             for n, wait in reversed(list(self.waiting.items())):
+                if OMARCHY and wait.is_set():
+                    continue
                 if self.keys[n] == key and x_runs(n):
                     os.replace(f"{BY_KEY}/{key}.{n}", f"{BY_KEY}/{key}")
                     del self.waiting[n]
@@ -440,9 +510,18 @@ class Session(socketserver.StreamRequestHandler):
                     if req["op"] == "create" and n is None:
                         key = req.get("key", "")
                         n = SPACES.take_back(key) or SPACES.create(req.get("label", "agent"), key)
+                        if OMARCHY:
+                            with SPACES.lock:
+                                SPACES.active[n] = (time.monotonic(), self.request)
                         reply = {"n": n, "display": display(n), "port": port(n)}
-                    elif req["op"] == "run" and n is not None:
-                        in_space(n, *req["argv"], cwd=req.get("cwd"), unit=req.get("unit"))
+                    elif n is not None and (req["op"] == "run" or OMARCHY and req["op"] == "touch"):
+                        if OMARCHY:
+                            with SPACES.lock:
+                                if n not in SPACES.active:
+                                    return
+                                SPACES.active[n] = (time.monotonic(), self.request)
+                        if req["op"] == "run":
+                            in_space(n, *req["argv"], cwd=req.get("cwd"), unit=req.get("unit"))
                         reply = {"ok": True}
                     elif req["op"] == "list":
                         reply = {"spaces": {str(k): v for k, v in sorted(SPACES.live.items())}}
@@ -472,8 +551,7 @@ def own_dir() -> None:
         sys.exit(f"{DIR} does not belong to this user. Remove it: sudo rm -rf {DIR}")
 
 
-def daemon() -> None:
-    os.makedirs(DIR, mode=0o700, exist_ok=True)
+def cleanup() -> None:
     own_dir()
     os.chmod(DIR, 0o700)
     # Spaces from a previous daemon have no owners any more. Sweep only their
@@ -484,12 +562,18 @@ def daemon() -> None:
         if old:  # a power cut can leave an empty file
             sweep(int(old[1]), os.path.basename(path).partition(".")[0])
         os.remove(path)
-    subprocess.run(["systemctl", "--user", "stop", "t3os-space-*.slice"], capture_output=True)
+    subprocess.run(["systemctl", "--user", "stop", SLICE.format("*")], capture_output=True)
     shutil.rmtree(f"{HOME}/.cache/t3os/spaces", ignore_errors=True)  # their Chrome profiles
     SPACES.share()
     if os.path.exists(SOCK):
         os.remove(SOCK)
-    threading.Thread(target=keep_awake, args=(MAIN_PORT, True), daemon=True).start()
+
+
+def daemon() -> None:
+    os.makedirs(DIR, mode=0o700, exist_ok=True)
+    cleanup()
+    if not OMARCHY:
+        threading.Thread(target=keep_awake, args=(MAIN_PORT, True), daemon=True).start()
     with Server(SOCK, Session) as server:
         os.chmod(SOCK, 0o600)
         server.serve_forever()
@@ -516,11 +600,23 @@ def main() -> None:
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     if cmd == "daemon":
         daemon()
+    elif cmd == "cleanup" and OMARCHY:
+        cleanup()
     elif cmd == "list":
         for n, label in live().items():
             print(f"{n}\t{display(int(n))}\t{port(int(n))}\t{label}")
     elif cmd == "view":
         n = int(sys.argv[2])
+        if OMARCHY:
+            if str(n) not in live():
+                sys.exit(f"no live space {n}")
+            p = port(n)
+            print(f"On your computer run: ssh -N -L {p}:127.0.0.1:{p} USER@HOST\n"
+                  f"Open vnc://127.0.0.1:{p} (view only). Ctrl+C stops sharing.", flush=True)
+            # -no6 alone can still leave libvncserver listening on [::1]:5900.
+            os.execvp("x11vnc", ["x11vnc", "-norc", "-display", display(n), "-viewonly", "-once",
+                                 "-nopw", "-listen", "127.0.0.1", "-rfbport", str(p),
+                                 "-no6", "-noipv6", "-rfbportv6", "-1"])
         os.execvp("xtigervncviewer", ["xtigervncviewer", "-FullScreen", "-ViewOnly",
                                       "-PasswordFile", f"{HOME}/.config/t3os/vncpasswd",
                                       f"localhost::{port(n)}"])

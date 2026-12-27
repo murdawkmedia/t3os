@@ -1,5 +1,7 @@
 <img src="docs/header.svg" alt="t3os" width="100%">
 
+See the [unofficial Omarchy port](omarchy/README.md) for user-level agent screens on Arch.
+
 > [!WARNING]
 > This is an early alpha release. Use with caution. I'm sorry in advance for all the issues 🙃
 

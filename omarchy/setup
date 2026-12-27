@@ -1,0 +1,315 @@
+#!/usr/bin/python3
+"""Install the Omarchy screens and agent hooks for the current user."""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+from datetime import datetime
+from pathlib import Path
+
+if sys.version_info < (3, 13):
+    sys.exit("Python 3.13 or newer required (Arch package python)")
+import tomllib
+
+HERE = Path(__file__).resolve().parent
+LOCAL = HERE.parent / "stick/root/usr/local"
+HOME = Path.home()
+DATA = HOME / ".local/share/t3os"
+BIN = HOME / ".local/bin"
+UNITS = HOME / ".config/systemd/user"
+SERVICE = "t3os-spaced.service"
+STATE = DATA / "install.json"
+CLAUDE = HOME / ".claude.json"
+SETTINGS = HOME / ".claude/settings.json"
+CODEX = HOME / ".codex/config.toml"
+SHELL = str(DATA / "agent-shell.sh")
+SERVER = {"command": "/usr/bin/python3", "args": [str(DATA / "desktop_mcp.py")]}
+MODE = {"T3OS_OMARCHY": "1"}
+HOOK = {"hooks": [{"type": "command", "command":
+        'case "$CLAUDE_ENV_FILE" in */session-env/*/sessionstart-hook-*.sh) '
+        f'printf "%s\\n" {shlex.quote(". " + shlex.quote(SHELL))} >> "$CLAUDE_ENV_FILE" ;; esac'}]}
+TABLES = {
+    "mcp_servers.desktop": {**SERVER, "default_tools_approval_mode": "approve", "env": MODE},
+    "shell_environment_policy.set": {"BASH_ENV": SHELL, "T3OS_AGENT": "codex", **MODE},
+    # A shell snapshot can restore the login DISPLAY after BASH_ENV picks the private one.
+    "features": {"shell_snapshot": False},
+}
+
+
+def files():
+    yield BIN / "t3os-space", b'''#!/bin/sh
+export T3OS_OMARCHY=1
+exec /usr/bin/python3 "$HOME/.local/share/t3os/t3os-space" "$@"
+'''
+    yield BIN / "t3os-doctor", (HERE.parent / "bin/t3os-doctor").read_bytes()
+    yield DATA / "t3os-space", (LOCAL / "bin/t3os-space").read_bytes()
+    for name in ("agent-shell.sh", "desktop_mcp.py", "keymap.py"):
+        yield DATA / name, (LOCAL / "lib/t3os" / name).read_bytes()
+    for p in (HERE / "systemd").rglob("*"):
+        if p.is_file():
+            yield UNITS / p.relative_to(HERE / "systemd"), p.read_bytes()
+
+
+def read(path):
+    if path.is_symlink():
+        sys.exit(f"Refusing to replace a symlink at {path}")
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def write(path, data, mode=0o600):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        try:
+            tmp.write(data)
+            tmp.flush()
+            os.chmod(tmp.name, path.stat().st_mode & 0o777 if path.exists() else mode)
+            os.replace(tmp.name, path)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+
+
+def edit_json(path, raw, original, remove):
+    config = json.loads(raw)
+    before = json.loads(original)
+    if path == CLAUDE:
+        fields = {"mcpServers": {"desktop": {"type": "stdio", **SERVER, "env": MODE}}}
+    else:
+        fields = {"env": {"BASH_ENV": SHELL, "T3OS_AGENT": "claude", **MODE},
+                  "hooks": {"SessionStart": [HOOK]}}
+    for section, additions in fields.items():
+        if remove and section not in config:
+            continue
+        table = config.setdefault(section, {})
+        for key, value in additions.items():
+            old = before.get(section, {}).get(key)
+            if key == "SessionStart":
+                if remove and key not in table:
+                    continue
+                hooks = table.setdefault(key, [])
+                if remove:
+                    if HOOK in hooks and HOOK not in (old or []):
+                        hooks.remove(HOOK)
+                    if not hooks and old is None:
+                        del table[key]
+                elif HOOK not in hooks:
+                    hooks.append(HOOK)
+            elif remove:
+                if table.get(key) == value and old != value:
+                    del table[key]
+            elif key in table and table[key] != value:
+                sys.exit(f"{path}: conflicting {section}.{key}")
+            else:
+                table[key] = value
+        if not table and section not in before:
+            del config[section]
+    if config == json.loads(raw):
+        return raw
+    return (json.dumps(config, indent=2, ensure_ascii=False) + "\n").encode()
+
+
+def edit_toml(raw, original, remove):
+    # Keep comments, formatting and order. Check each splice against the parsed
+    # result so a header inside a multiline string can never redirect an edit.
+    text = raw.decode()
+    config = tomllib.loads(text)
+    before = tomllib.loads(original.decode())
+    desktop = config.get("mcp_servers", {}).get("desktop")
+    if not remove and desktop is not None and any(desktop.get(k) != v for k, v in SERVER.items()):
+        sys.exit(f"{CODEX}: another desktop server is already configured")
+    for section, additions in TABLES.items():
+        parent, _, child = section.partition(".")
+        if remove and (parent not in config or child and child not in config[parent]):
+            continue
+        table = config.setdefault(parent, {})
+        existed = child in table
+        old = before.get(parent, {})
+        if child:
+            table = table.setdefault(child, {})
+            old = old.get(child, {})
+        header = re.search(rf'(?m)^[ \t]*\[\s*{re.escape(section)}\s*\][ \t]*(?:#.*)?$', text)
+        inline = None
+        if section == "shell_environment_policy.set" and existed and not header:
+            inline = re.search(r"(?m)^[ \t]*(?:shell_environment_policy\.)?set\s*=\s*\{([^\n]*)\}", text)
+        lines = []
+        for key, value in additions.items():
+            if isinstance(value, dict):
+                literal = "{ " + ", ".join(f"{k} = {json.dumps(v)}" for k, v in value.items()) + " }"
+            else:
+                literal = json.dumps(value)
+            line = f"{key} = {literal}\n"
+            if remove:
+                if table.get(key) != value or old.get(key) == value:
+                    continue
+                if key == "shell_snapshot" and old.get(key) is True:
+                    table[key] = True
+                else:
+                    del table[key]
+                    if inline:
+                        pos = inline.start(1)
+                        entry = re.escape(line.strip())
+                        text = text[:pos] + re.sub(rf",\s*{entry}|{entry}\s*,\s*|{entry}", "", text[pos:], count=1)
+                    elif header:
+                        text = text[:header.end()] + re.sub(rf"(?m)^{re.escape(line.strip())}[ \t]*(?:#.*)?(?:\n|\Z)", "",
+                                                            text[header.end():], count=1)
+                    continue
+            elif key not in table:
+                table[key] = value
+                lines.append(line)
+                continue
+            elif table[key] == value:
+                continue
+            elif key != "shell_snapshot" or table[key] is not True:
+                sys.exit(f"{CODEX}: conflicting {section}.{key}")
+            else:
+                table[key] = False
+            if header:
+                text = text[:header.end()] + re.sub(r"(?m)^([ \t]*shell_snapshot\s*=\s*)(true|false)\b",
+                    lambda m: m[1] + json.dumps(table[key]), text[header.end():], count=1)
+        if lines:
+            if inline:
+                pos = inline.start(1)
+                extra = ", ".join(line.strip() for line in lines)
+                text = text[:pos] + extra + (", " if inline[1].strip() else "") + text[pos:]
+            elif header:
+                pos = header.end()
+                text = text[:pos] + "\n" + "".join(lines) + text[pos:].removeprefix("\n")
+            else:
+                text += f"\n[{section}]\n" + "".join(lines)
+        if remove and not table and (child not in before.get(parent, {}) if child else parent not in before):
+            if header:
+                above = text[:header.start()]
+                if above == "\n" or above.endswith("\n\n"):  # the blank line that setup added
+                    above = above[:-1]
+                text = above + text[header.end():].removeprefix("\n")
+            if child:
+                del config[parent][child]
+        if remove and not config[parent] and parent not in before:
+            del config[parent]
+    if tomllib.loads(text) != config:
+        sys.exit(f"Cannot safely edit {CODEX}. Check the desktop, shell and feature tables.")
+    return text.encode()
+
+
+def systemctl(*args):
+    return subprocess.run(["systemctl", "--user", *args], check=True, capture_output=True, text=True).stdout.strip()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--check", action="store_true", help="check prerequisites and settings without writing")
+    action.add_argument("--remove", action="store_true")
+    parser.add_argument("--force", action="store_true", help="allow closing live screens")
+    args = parser.parse_args()
+    packages = {"systemctl": "systemd"}
+    if not args.remove:
+        packages.update({"systemd-run": "systemd", "Xvfb": "xorg-server-xvfb", "x11vnc": "x11vnc",
+                         "xdotool": "xdotool", "import": "imagemagick", "xprop": "xorg-xprop",
+                         "xdpyinfo": "xorg-xdpyinfo", "chromium": "chromium", "bash": "bash"})
+    missing = [f"{cmd} (Arch package {pkg})" for cmd, pkg in packages.items() if not shutil.which(cmd)]
+    if missing:
+        sys.exit("Missing: " + ", ".join(missing))
+    record = read(STATE)
+    state = {} if record is None else json.loads(record)
+    if args.remove and not state:
+        return
+    changes = {}
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    backup = DATA / "backups" / stamp
+    first = DATA / "backups" / state.get("backup", stamp)
+    settings = {path: read(path) for path in (CLAUDE, SETTINGS, CODEX)}
+    for path, raw in settings.items():
+        if args.remove and raw is None:
+            continue
+        original = raw
+        if state:
+            original = (first / path.name).read_bytes() if path.name in state["originals"] else None
+        empty = b"" if path == CODEX else b"{}"
+        edit = edit_toml if path == CODEX else lambda *a: edit_json(path, *a)
+        base = empty if original is None else original
+        current = empty if raw is None else raw
+        if args.remove and current == edit(base, base, False):
+            new = original
+        else:
+            new = edit(current, base, args.remove)
+        if new != raw:
+            changes[path] = (raw, new)
+    hashes, both = {}, {}
+    for path, data in files():
+        raw = read(path)
+        name = str(path.relative_to(HOME))
+        current = None if raw is None else hashlib.sha256(raw).hexdigest()
+        if current and current not in state.get("files", {}).get(name, ()):
+            if args.remove:
+                print(f"Keeping edited file {path}")
+                continue
+            sys.exit(f"File already exists or was edited: {path}")
+        hashes[name] = [hashlib.sha256(data).hexdigest()]
+        both[name] = [current, *hashes[name]] if current else hashes[name]
+        new = None if args.remove else data
+        if raw != new:
+            changes[path] = (raw, new)
+    active = systemctl("show", SERVICE, "-p", "ActiveState", "--value")
+    if args.check:
+        if state and (changes or active != "active"):
+            sys.exit("Installed files, settings or service need attention.")
+        print("Installation checked." if state else "Ready to install.")
+        return
+    if not args.force and active != "inactive":
+        if active != "active" or subprocess.check_output([BIN / "t3os-space", "list"], timeout=5):
+            sys.exit("Screens are live or cannot be checked. Close them first or use --force.")
+    if not state:
+        state = {"backup": first.name, "originals": [p.name for p, data in settings.items() if data is not None]}
+    for path, raw in settings.items():
+        if raw is not None and (record is None or path in changes):
+            write(backup / path.name, raw)
+    # Record the old and new files first, so a second run can finish or remove an interrupted one.
+    # A service that the user disabled or stopped stays so. One that this run stops is started again.
+    start = active != "inactive" or state.get("start", False)
+    if not args.remove:
+        write(STATE, json.dumps({**state, "files": both, "start": start}).encode())
+    if args.remove:
+        if (UNITS / SERVICE).exists():  # not after an interrupted run
+            systemctl("disable", "--now", SERVICE)
+    elif changes and active != "inactive":
+        systemctl("stop", SERVICE)
+    for path, (raw, new) in changes.items():
+        if read(path) != raw:
+            sys.exit(f"{path} changed during setup. Retry when idle.")
+        if new is None:
+            path.unlink()
+            if path.parent.suffix == ".d" and not any(path.parent.iterdir()):
+                path.parent.rmdir()
+        else:
+            write(path, new, 0o755 if path.parent == BIN else 0o600)
+    if args.remove:
+        STATE.unlink()
+    systemctl("daemon-reload")
+    if not args.remove:
+        if not state.get("enabled"):
+            systemctl("enable", "--now", SERVICE)
+        elif start:
+            systemctl("start", SERVICE)
+        write(STATE, json.dumps({**state, "files": hashes, "enabled": True, "start": False}).encode())
+    print("Removed." if args.remove else "Installed.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except tomllib.TOMLDecodeError:
+        sys.exit(f"Invalid TOML or unsupported table layout in {CODEX}")
+    except (ValueError, TypeError, AttributeError, KeyError):
+        sys.exit("Invalid JSON settings or installation record.")
+    except (OSError, subprocess.SubprocessError) as error:
+        sys.exit(str(error))

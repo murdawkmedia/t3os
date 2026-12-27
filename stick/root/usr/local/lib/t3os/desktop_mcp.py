@@ -30,13 +30,16 @@ import sys
 import threading
 import time
 
-SHARED_DISPLAY = os.environ.get("T3OS_DISPLAY")
+OMARCHY = os.environ.get("T3OS_OMARCHY") == "1"
+SHARED_DISPLAY = None if OMARCHY else os.environ.get("T3OS_DISPLAY")
 SPACES = "/tmp/t3os-spaces"
 BUTTONS = {"left": "1", "middle": "2", "right": "3"}
 SCROLL = {"up": "4", "down": "5", "left": "6", "right": "7"}
+KEYMAP = [sys.executable, "-IS", os.path.join(os.path.dirname(__file__), "keymap.py")] if OMARCHY else ["xmodmap"]
 KEYS_WAIT = 0.2  # seconds an app needs to read its keys before and after a change of the keyboard
-CHROME = ["google-chrome", "--force-dark-mode", "--ozone-platform=x11", "--password-store=basic",
-          "--no-first-run", "--no-default-browser-check"]
+CHROME = ["chromium" if OMARCHY else "google-chrome", "--force-dark-mode", "--ozone-platform=x11",
+          "--password-store=basic", "--no-first-run", "--no-default-browser-check",
+          *(["--window-position=0,0", "--window-size=1440,900"] if OMARCHY else [])]
 
 SCREENS = """You get a private screen for this session. The desktop tools show it and
 control it. It starts at your first desktop tool call. Call screen_info before
@@ -46,6 +49,9 @@ To keep a GUI app open after its shell command ends, start it
 with `setsid -f` or the launch tool. The screen and its apps stop 30
 minutes after the session ends."""
 
+if OMARCHY:
+    SCREENS += " At capacity, a waiting screen or one idle for ten minutes may close sooner."
+
 SHARED = """Your desktop tools use the shared screen DISPLAY={d}. Other sessions and
 people can use it too."""
 
@@ -53,6 +59,7 @@ space: dict = {}  # n, display, port once this session has a screen
 lock = threading.Lock()  # tools can run in parallel; they share one space
 mouse_lock = threading.Lock()  # a click during a drag would release the button
 type_lock = threading.Lock()  # two texts at once would take each other's spare keys
+tiles: list[str] = []  # kept outside the connection snapshot used by screenshot
 notices: list[str] = []  # told to the agent once, in the next tool result
 session = {"key": os.environ.get("CLAUDE_CODE_SESSION_ID", "")}  # Codex: set from each call
 
@@ -108,15 +115,24 @@ def daemon(msg: dict, retry: bool = True) -> dict:
 def drop() -> None:
     """Forgets this session's screen and closes its daemon connection."""
     if "conn" in space:
-        space["io"].close()
+        try:
+            space["io"].close()
+        except OSError:  # a failed flush can be retried on close after eviction
+            pass
         space["conn"].close()
     space.clear()
+    tiles.clear()
 
 
 def owned() -> bool:
     """Whether the daemon still holds this session's connection, and so its
     screen. A restarted daemon closed it, and may have given the same screen
     number to another session, so the X socket alone proves nothing."""
+    if OMARCHY:
+        try:
+            return daemon({"op": "touch"})["ok"]
+        except RuntimeError:  # the daemon closed our connection to reclaim an idle screen
+            return False
     try:
         return space["conn"].recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) != b""
     except BlockingIOError:
@@ -161,8 +177,13 @@ def display() -> str:
         if "display" not in space:
             with open(f"/proc/{os.getppid()}/comm") as f:
                 agent = f.read().strip()
-            space.update(daemon({"op": "create", "key": session["key"],
-                                 "label": f"{agent.capitalize()} · {os.path.basename(folder()) or '/'}"}))
+            try:
+                space.update(daemon({"op": "create", "key": session["key"],
+                                     "label": f"{agent.capitalize()} · {os.path.basename(folder()) or '/'}"}))
+            except RuntimeError as error:
+                if old and OMARCHY:
+                    raise RuntimeError(f"Your old screen is gone. {error}") from None
+                raise
             if old:
                 notices.append(f"Your old screen is gone. You now have a new empty screen, "
                                f"DISPLAY={space['display']}. Start your apps again on "
@@ -219,19 +240,42 @@ def xprop(d: str, *args: str) -> str | None:
     return out.stdout if out.returncode == 0 else None
 
 
+def named_windows(d: str) -> list[str]:
+    """Ids of the visible top-level windows on d. Menus and tooltips have no name or class."""
+    out = subprocess.run(["xdotool", "search", "--onlyvisible", "--maxdepth", "1", "--name", "--class", ".+"],
+                         env={**os.environ, "DISPLAY": d}, capture_output=True, text=True, timeout=5)
+    if out.returncode and (out.returncode != 1 or out.stderr):
+        raise RuntimeError(f"cannot read windows on {d}")
+    return sorted(out.stdout.split(), key=int)
+
+
 def app_windows(d: str, first_only: bool = False) -> list[str] | None:
     """Top-level app windows on display d as "id x y width height title" lines,
     without the tint2 top bar. None if the window manager is not up yet.
     Windows that close during the scan are skipped. first_only stops at the
     first app window."""
     env = {**os.environ, "DISPLAY": d}
-    out = xprop(d, "-root", "_NET_CLIENT_LIST")
-    if out is None:
-        raise RuntimeError(f"cannot read windows on {d}")
-    if "window id" not in out:
-        return None  # no _NET_CLIENT_LIST yet: openbox is still starting
+    if OMARCHY:
+        # No window manager. The order is fixed, so the layout stays when a click raises a window.
+        ids = named_windows(d)
+        # Chromium can open one pixel short of the requested size on bare X.
+        if ids and tiles != ids and (len(ids) > 1 or '"Chromium"' in (xprop(d, "-id", ids[0], "WM_CLASS") or "")):
+            import math
+            cols = math.ceil(math.sqrt(len(ids)))
+            w, h = 1440 // cols, 900 // math.ceil(len(ids) / cols)
+            for i, wid in enumerate(ids):
+                run("xdotool", "windowsize", wid, str(w), str(h),
+                    "windowmove", wid, str(i % cols * w), str(i // cols * h))
+        tiles[:] = ids
+    else:
+        out = xprop(d, "-root", "_NET_CLIENT_LIST")
+        if out is None:
+            raise RuntimeError(f"cannot read windows on {d}")
+        if "window id" not in out:
+            return None  # no _NET_CLIENT_LIST yet: openbox is still starting
+        ids = re.findall(r"0x[0-9a-f]+", out.split("#", 1)[1])
     rows = []
-    for wid in re.findall(r"0x[0-9a-f]+", out.split("#", 1)[1]):
+    for wid in ids:
         kind = xprop(d, "-id", wid, "_NET_WM_WINDOW_TYPE")
         if kind is None or "_NET_WM_WINDOW_TYPE_DOCK" in kind:
             continue
@@ -239,6 +283,13 @@ def app_windows(d: str, first_only: bool = False) -> list[str] | None:
             return [wid]
         name = subprocess.run(["xdotool", "getwindowname", wid], env=env, capture_output=True, text=True,
                               errors="replace", timeout=5)
+        if OMARCHY:  # No frame or border, and xwininfo need not be installed.
+            geo = subprocess.run(["xdotool", "getwindowgeometry", "--shell", wid], env=env, capture_output=True,
+                                 text=True, timeout=5)
+            if not name.returncode and not geo.returncode:
+                g = dict(line.split("=", 1) for line in geo.stdout.split())
+                rows.append(f"{wid} {g['X']} {g['Y']} {g['WIDTH']} {g['HEIGHT']} {name.stdout.strip()}")
+            continue
         # xdotool getwindowgeometry adds the title bar and border to the position twice.
         geo = subprocess.run(["xwininfo", "-id", wid], env=env, capture_output=True, text=True,
                              errors="replace", timeout=5)
@@ -304,6 +355,9 @@ def screen_info() -> str:
     d, host, port = s["display"], os.uname().nodename, s["port"]
     check_screen(d, "private")
     shell = f'Run `echo "$DISPLAY"` in the next shell. If it differs, prefix GUI commands with DISPLAY={d}.'
+    if OMARCHY:
+        return told(f"Private screen {s['n']}, DISPLAY={d}. {shell} To watch, run t3os-space view {s['n']} "
+                    "on this machine and follow its SSH tunnel instructions. The viewer is read-only.")
     if shared_on_tailnet(port):
         watch = f"To watch: vnc://{host}:{port} on the tailnet (without one, SSH tunnel to port {port})"
     else:
@@ -319,27 +373,32 @@ def screenshot():
     pixel coordinates of this image. The bar at the bottom names the open
     windows. The one with a pink line gets the keys that you type."""
     s = None if SHARED_DISPLAY else current()
-    # The default level (7) takes more CPU time than the rest of the screenshot. Level 1 gives the same pixels.
-    image = Image(run("import", "-window", "root", "-define", "png:compression-level=1", "png:-"))
-    if s is None:
-        return image
-    d = s["display"]
     hint = ""
     try:
-        if not app_windows(d, first_only=True):
+        if s is not None and not app_windows(d := s["display"], first_only=True):
             hint = (f"No app windows on this screen ({d}) yet. "
                     f"Check that the app started with DISPLAY={d}.")
     except Exception:  # the hint is optional; never fail the screenshot
         pass
+    # The default level (7) takes more CPU time than the rest of the screenshot. Level 1 gives the same pixels.
+    image = Image(run("import", "-window", "root", "-define", "png:compression-level=1", "png:-"))
+    if s is None:
+        return image
     if current() != s:  # a new screen can have the same number, but not the same connection
         raise RuntimeError(told("The screen was replaced during the screenshot. Take a new screenshot."))
     note = told(hint).strip()
     return [image, note] if note else image
 
 
-def mouse(x: int, y: int, *args: str) -> str:
+def mouse(x: int, y: int, *args: str, focus: bool = False) -> str:
     with mouse_lock:
-        run("xdotool", "mousemove", str(x), str(y), *args)
+        move = ["mousemove", str(x), str(y)]
+        if focus:
+            pos = run("xdotool", *move, "getmouselocation", "--shell")
+            wid = dict(line.split("=") for line in pos.decode().splitlines())["WINDOW"]
+            # Chromium closes an open menu if it loses focus.
+            move = ["windowfocus", wid, "windowraise", wid] if wid in named_windows(display()) else []
+        run("xdotool", *move, *args)
     return told()
 
 
@@ -347,7 +406,9 @@ def mouse(x: int, y: int, *args: str) -> str:
 def click(x: int, y: int, button: str = "left", count: int = 1) -> str:
     """Move the mouse to (x, y) and click. button: left, middle, or right.
     count: 2 gives a double click."""
-    reply = mouse(x, y, "click", "--repeat", str(count), BUTTONS[button])
+    reply = mouse(x, y, "click", "--repeat", str(count), BUTTONS[button], focus=OMARCHY)
+    if OMARCHY:
+        return reply
     # Openbox can hold the click back while the app already gets keys. Xlib exits if the
     # screen goes away, so it runs in a process of its own.
     try:
@@ -382,7 +443,7 @@ def type_keys(text: str) -> None:
 
 def set_keys(codes: list[str], names: list[str]) -> None:
     """Puts each key name on a keycode. An empty name frees the keycode."""
-    run("xmodmap", *[a for code, name in zip(codes, names) for a in ("-e", f"keycode {code} = {name}")])
+    run(*KEYMAP, *[a for code, name in zip(codes, names) for a in ("-e", f"keycode {code} = {name}")])
 
 
 def type_with_spare_keys(text: str) -> None:
@@ -390,7 +451,7 @@ def type_with_spare_keys(text: str) -> None:
     # again right after the press. An app that reads the key later loses the
     # character. So put them on spare keys before typing, and leave them there
     # until the app is done. Type in parts if there are more than spare keys.
-    spare = re.findall(r"^keycode +(\d+) =\s*$", run("xmodmap", "-pke").decode(), re.M)
+    spare = re.findall(r"^keycode +(\d+) =\s*$", run(*KEYMAP, "-pke").decode(), re.M)
     if not spare:
         raise RuntimeError("this screen has no spare keys for characters outside ASCII")
     used = 0
@@ -431,7 +492,7 @@ def without_alt(keys: str) -> str:
     names = r"\b(?:F\d+|KP_(?:Add|Divide|Multiply|Subtract))\b"
     if not re.search(names, keys):
         return keys
-    keymap = run("xmodmap", "-pke").decode()
+    keymap = run(*KEYMAP, "-pke").decode()
 
     def keycode(name: re.Match) -> str:
         found = re.search(rf"^keycode +(\d+) = {name[0]}\b", keymap, re.M)
@@ -469,7 +530,7 @@ def open_url(url: str) -> str:
     has its own new Chrome profile."""
     s = {} if SHARED_DISPLAY else current()
     profile = [f"--user-data-dir={os.path.expanduser('~')}/.cache/t3os/spaces/{s['n']}/chrome"] if s else []
-    spawn([*CHROME, *profile, "--new-window", url])
+    spawn([*CHROME, *profile, "--new-window", *(["--"] if OMARCHY else []), url])
     return told("opened. Wait for it to load. Then take a screenshot.")
 
 
@@ -486,8 +547,15 @@ def launch(command: str) -> str:
 @tool
 def wait(seconds: float = 1.0) -> str:
     """Wait up to 30 seconds. Use this while a page or app loads."""
+    if OMARCHY and space.get("display"):
+        display()  # wait is the only desktop tool that otherwise never contacts the screen
     time.sleep(min(seconds, 30))
     return told()
+
+
+if OMARCHY:
+    TOOLS["screenshot"][1]["description"] = "Take a 1440x900 screenshot. Click a window to focus it before typing."
+    TOOLS["open_url"][1]["description"] = "Open a URL in this screen's private Chromium profile."
 
 
 # ------------------------------------------------------------------ MCP over stdio

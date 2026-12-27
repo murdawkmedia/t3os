@@ -1,0 +1,3 @@
+[Slice]
+MemoryMax=6G
+CPUWeight=20

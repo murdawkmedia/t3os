@@ -10,15 +10,24 @@ case ${T3OS_AGENT:-} in
   *) _t3os_key=${CLAUDE_CODE_SESSION_ID:-${CODEX_THREAD_ID:-}} ;;
 esac
 if [[ $_t3os_key =~ ^[a-zA-Z0-9-]{1,64}$ ]]; then
-  # Older T3 servers can still pass the shared viewer's DISPLAY to agents.
+  # A graphical login can also pass the local Wayland session to an agent.
+  if [[ ${T3OS_OMARCHY:-} == 1 ]]; then
+    unset WAYLAND_DISPLAY
+    if [[ ${DISPLAY:-} =~ ^:[0-9](\.0)?$ ]]; then
+      unset DISPLAY
+    fi
+  fi
   # Keep explicit displays such as SSH forwarding and xvfb-run.
-  if [[ -n ${T3OS_DISPLAY:-} ]]; then
+  if [[ -n ${T3OS_DISPLAY:-} && ${T3OS_OMARCHY:-} != 1 ]]; then
     export DISPLAY="$T3OS_DISPLAY"
   elif [[ ${DISPLAY:-} == :99 ]]; then
     unset DISPLAY
   elif [[ -n ${T3OS_SCREEN:-} && ${DISPLAY:-} == "${T3OS_SCREEN#* }" &&
     ${T3OS_SCREEN% *} != "$_t3os_key" ]]; then
     unset DISPLAY # inherited from the outer agent, not set explicitly
+    if [[ ${T3OS_OMARCHY:-} == 1 ]]; then
+      unset CHROME_USER_DATA_DIR
+    fi
   fi
   # Every account can write to /tmp. Trust a screen only in this user's own folder.
   if [[ -z ${DISPLAY:-} && -O /tmp/t3os-spaces && ! -L /tmp/t3os-spaces &&
@@ -27,6 +36,9 @@ if [[ $_t3os_key =~ ^[a-zA-Z0-9-]{1,64}$ ]]; then
     [[ ${T3OS_SCREEN:-} != "$_t3os_key $_t3os_display" ]] && # removed on purpose, such as env -u DISPLAY
     [[ $_t3os_display =~ ^:1[0-9][0-9]$ && -S /tmp/.X11-unix/X${_t3os_display#:} ]]; then
     export DISPLAY="$_t3os_display" T3OS_SCREEN="$_t3os_key $_t3os_display"
+    if [[ ${T3OS_OMARCHY:-} == 1 ]]; then
+      export BROWSER=chromium CHROME_USER_DATA_DIR="$HOME/.cache/t3os/spaces/$((${DISPLAY#:} - 100))/chrome"
+    fi
   fi
 fi
 unset _t3os_key _t3os_display

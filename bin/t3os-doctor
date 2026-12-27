@@ -41,7 +41,8 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
 OK, WARN, FAIL, SKIP = "ok", "WARN", "FAIL", "-"
-RANK = {SKIP: 0, OK: 1, WARN: 2, FAIL: 3}
+ACCEPTED = "accepted"
+RANK = {SKIP: 0, OK: 1, ACCEPTED: 2, WARN: 3, FAIL: 4}
 Result = Tuple[str, str]  # (status, detail)
 
 GROUPS = {
@@ -251,7 +252,9 @@ def boot_unlock(box: Box) -> Result:
     if box.linux:
         if "crypt" not in run(["lsblk", "-no", "TYPE"])[1].split():
             return OK, "no disk encryption"
-        if "tpm2-device" in read("/etc/crypttab"):
+        # crypttab can be readable by root only. systemd copies its options into these units.
+        units = Path("/run/systemd/generator").glob("systemd-cryptsetup@*.service")
+        if any("tpm2-device" in read(path) for path in ("/etc/crypttab", *units)):
             return OK, "encrypted, TPM unlock"
         return FAIL, "encrypted disk asks for a passphrase at every boot"
     if "FileVault is On" in run(["fdesetup", "status"])[1]:
@@ -763,7 +766,7 @@ def screen_control(box: Box) -> Result:
 
 @check("screen", "spaces", linux_only=True)
 def screen_spaces(box: Box) -> Result:
-    if not Path("/usr/local/bin/t3os-space").exists():
+    if not (Path("/usr/local/bin/t3os-space").is_file() or (box.home / ".local/bin/t3os-space").is_file()):
         return FAIL, "no t3os-space: all agents share one screen"
     try:
         with socket.socket(socket.AF_UNIX) as conn:
@@ -805,12 +808,12 @@ def mcp_tools(command: List[str], env: Dict[str, str]) -> Tuple[List[str], str]:
     return [], last_line(proc.stderr) or f"exit {proc.returncode}"
 
 
-def desktop_mcp_command(entry: object) -> Optional[List[str]]:
+def desktop_mcp_command(entry: object, script: str) -> Optional[List[str]]:
     """Run no other program that the settings name, only the system's Python with the t3os script."""
     if not isinstance(entry, dict):
         return None
     command, args = entry.get("command"), entry.get("args")
-    allowed = command == "/usr/bin/python3" and args in ([DESKTOP_MCP], ["-u", DESKTOP_MCP])
+    allowed = command == "/usr/bin/python3" and args in ([script], ["-u", script])
     return [command, *args] if allowed else None
 
 
@@ -829,14 +832,17 @@ def screen_desktop_mcp(box: Box) -> Result:
         problems.append("not set up in Codex")
     elif not re.search(r'^\s*default_tools_approval_mode\s*=\s*"approve"', codex.group(1), re.M):
         problems.append("Codex asks at each call, and `codex exec` cannot answer")
-    claude_command = desktop_mcp_command(claude) if claude else None
+    local = box.home / ".local/share/t3os/desktop_mcp.py"
+    script = str(local) if local.is_file() else DESKTOP_MCP
+    env = {**box.env, "T3OS_OMARCHY": "1"} if script == str(local) else box.env
+    claude_command = desktop_mcp_command(claude, script) if claude else None
     if claude:
         if claude_command:
-            tools, error = mcp_tools(claude_command, box.env)
+            tools, error = mcp_tools(claude_command, env)
             if "screenshot" not in tools:
                 problems.append("the desktop server does not start: " + (error or "no screenshot tool"))
         else:
-            problems.append(f"Claude Code must start the desktop server with /usr/bin/python3 {DESKTOP_MCP}")
+            problems.append(f"Claude Code must start the desktop server with /usr/bin/python3 {script}")
     if codex and sys.version_info >= (3, 11):  # tomllib. A t3os PC has it
         import tomllib
         try:
@@ -846,11 +852,11 @@ def screen_desktop_mcp(box: Box) -> Result:
         if server.get("enabled") is False:
             problems.append("disabled in Codex")
         else:
-            codex_command = desktop_mcp_command(server)
+            codex_command = desktop_mcp_command(server, script)
             if not codex_command:
-                problems.append(f"Codex must start the desktop server with /usr/bin/python3 {DESKTOP_MCP}")
+                problems.append(f"Codex must start the desktop server with /usr/bin/python3 {script}")
             elif codex_command != claude_command:  # Claude Code's command ran already
-                tools, error = mcp_tools(codex_command, box.env)
+                tools, error = mcp_tools(codex_command, env)
                 if "screenshot" not in tools:
                     problems.append("the desktop server does not start in Codex: " + (error or "no screenshot tool"))
     return (FAIL, "; ".join(problems)) if problems else (OK, "Claude Code and Codex")
@@ -858,16 +864,26 @@ def screen_desktop_mcp(box: Box) -> Result:
 
 @check("screen", "agent-shell", linux_only=True)
 def screen_agent_shell(box: Box) -> Result:
-    if not os.path.isfile(AGENT_SHELL):
+    local = box.home / ".local/share/t3os/agent-shell.sh"
+    if local.is_file():
+        shell = str(local)
+        claude = box.claude or {}
+        codex = read(box.home / ".codex/config.toml")
+    elif os.path.isfile(AGENT_SHELL):
+        shell = AGENT_SHELL
+        claude = json.loads(read(CLAUDE_MANAGED / "managed-settings.json", "{}"))
+        codex = read(CODEX_MANAGED)
+    else:
         return WARN, "no agent screen hook"
-    claude = json.loads(read(CLAUDE_MANAGED / "managed-settings.json", "{}"))
     start = claude.get("hooks", {}).get("SessionStart", [])
-    codex = read(CODEX_MANAGED)
     issues = []
-    if not any(AGENT_SHELL in h.get("command", "") for group in start for h in group.get("hooks", [])):
+    if not any(shell in h.get("command", "") for group in start for h in group.get("hooks", [])):
         issues.append("Claude SessionStart hook missing")
-    if any(line not in codex for line in (f'BASH_ENV = "{AGENT_SHELL}"', 'T3OS_AGENT = "codex"', "shell_snapshot = false")):
-        issues.append("Codex settings are out of date; run: sudo t3os-desktop-setup")
+    if claude.get("env", {}).get("BASH_ENV") != shell:
+        issues.append("Claude BASH_ENV missing")
+    if any(line not in codex for line in (f'BASH_ENV = "{shell}"', 'T3OS_AGENT = "codex"')) or not re.search(
+            r"(?m)^\s*shell_snapshot\s*=\s*false\b", codex):
+        issues.append("Codex settings are out of date")
     if ":99" in (box.plain.get("DISPLAY"), box.env.get("DISPLAY")):
         issues.append("shell inherits shared :99")
     if "DISPLAY=:99" in box.t3_env:
@@ -1253,6 +1269,24 @@ def limits_git_tmp_packs(box: Box) -> Result:
     return (FAIL if size > 50e9 else WARN), f"{count} leftover git tmp_pack files, {gb(size)}"
 
 
+def apply_accepted(home: Path, checks: dict) -> None:
+    try:
+        entries = json.loads((home / ".config/t3os/accepted.json").read_text())
+        if not isinstance(entries, dict) or not all(isinstance(r, str) and r.strip() for r in entries.values()):
+            raise ValueError
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError):
+        checks["manifest.accepted"] = {"status": WARN, "detail": "cannot read accepted.json as check names and reasons"}
+        return
+    unknown = entries.keys() - checks.keys()
+    for name, reason in entries.items():
+        if name not in unknown and checks[name]["status"] in (WARN, FAIL):
+            checks[name].update(status=ACCEPTED, reason=reason)
+    if unknown:
+        checks["manifest.accepted"] = {"status": WARN, "detail": "unknown check in accepted.json"}
+
+
 def probe() -> dict:
     box = Box()
     results: Dict[str, Result] = {}
@@ -1265,8 +1299,10 @@ def probe() -> dict:
                 results[key] = (FAIL, f"check crashed: {error!r}")
             if key in NOT_BUILT and results[key][0] != OK and MANIFEST.is_file():
                 results[key] = (SKIP, "not built yet: " + results[key][1])
+    checks = {k: {"status": s, "detail": d} for k, (s, d) in results.items()}
+    apply_accepted(box.home, checks)
     return {"hostname": socket.gethostname(), "os": f"{box.system} {platform.release()}",
-            "user": box.user.pw_name, "checks": {k: {"status": s, "detail": d} for k, (s, d) in results.items()}}
+            "user": box.user.pw_name, "checks": checks}
 
 
 # ------------------------------------------------------------ runner side
@@ -1376,8 +1412,9 @@ def render(hosts: List[dict], color: bool) -> str:
         lines.append("  ".join([host["name"].ljust(width)] +
                                [cell(group_status(host, g), 8) for g in GROUPS]).rstrip())
         for key, c in host["checks"].items():
-            if c["status"] in (WARN, FAIL):
-                details.append(f"{host['name'].ljust(width)}  {key.ljust(22)}  {cell(c['status'], 4)}  {c['detail']}")
+            if c["status"] in (WARN, FAIL, ACCEPTED):
+                reason = f" ({c['reason']})" if "reason" in c else ""
+                details.append(f"{host['name'].ljust(width)}  {key.ljust(22)}  {cell(c['status'], 4)}  {c['detail']}{reason}")
     return "\n".join(lines + ([""] + details if details else []))
 
 

@@ -261,6 +261,44 @@ class DesktopMcpTests(unittest.TestCase):
             self.assertEqual(probe.call_count, 0)
 
 
+class AcceptanceTests(unittest.TestCase):
+    def test_tpm_unlock_is_found_when_only_root_can_read_crypttab(self):
+        for options, expected in (("tpm2-device=auto", doctor.OK), ("discard", doctor.FAIL)):
+            with mock.patch.object(doctor, "run", return_value=(0, "crypt", "")), \
+                    mock.patch.object(Path, "glob", return_value=[Path("unit")]), \
+                    mock.patch.object(doctor, "read", lambda path: options if path == Path("unit") else ""):
+                self.assertEqual(doctor.boot_unlock(mock.Mock(linux=True))[0], expected)
+
+    def test_accepted_checks_preserve_details_and_share_no_reasons(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, ".config/t3os/accepted.json")
+            path.parent.mkdir(parents=True)
+            checks = {"boot." + k: {"status": k, "detail": "original"}
+                      for k in (doctor.FAIL, doctor.WARN, doctor.OK, doctor.SKIP)}
+            path.write_text(json.dumps(dict.fromkeys(checks, "private reason")))
+            doctor.apply_accepted(Path(tmp), checks)
+            for status in (doctor.WARN, doctor.FAIL):
+                self.assertEqual(checks["boot." + status],
+                                 {"status": "accepted", "reason": "private reason", "detail": "original"})
+            for status in (doctor.OK, doctor.SKIP):
+                self.assertEqual(checks["boot." + status], {"status": status, "detail": "original"})
+            host = {"name": "local", "checks": checks}
+            self.assertNotIn("private reason", json.dumps(doctor.mask(host, 1)))
+            with mock.patch.object(doctor, "check_host", return_value=host), mock.patch("sys.argv", ["doctor"]), \
+                    mock.patch("builtins.print"):
+                self.assertEqual(doctor.main(), 0)
+
+    def test_invalid_acceptance_is_a_warning(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, ".config/t3os/accepted.json")
+            path.parent.mkdir(parents=True)
+            for raw in ("{", "[]", '{"missing": "private"}', '{"boot.unlock": 7}'):
+                path.write_text(raw)
+                checks = {"boot.unlock": {"status": doctor.FAIL}}
+                doctor.apply_accepted(Path(tmp), checks)
+                self.assertCountEqual([r["status"] for r in checks.values()], [doctor.FAIL, doctor.WARN])
+
+
 class ParserTests(unittest.TestCase):
     def test_parse_etime(self):
         self.assertEqual(doctor.parse_etime("05:09"), 309)

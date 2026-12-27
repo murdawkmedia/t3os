@@ -1,0 +1,10 @@
+[Unit]
+Description=Private agent screens
+
+[Service]
+ExecStart=%h/.local/bin/t3os-space daemon
+ExecStopPost=%h/.local/bin/t3os-space cleanup
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
