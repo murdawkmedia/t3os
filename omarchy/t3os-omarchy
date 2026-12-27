@@ -197,7 +197,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("status")
-    commands.add_parser("remove")
+    commands.add_parser("remove").add_argument("--force", action="store_true", help="close screens that are in use")
     commands.add_parser("auto").add_argument("mode", choices=["on", "off"])
     commands.add_parser("update").add_argument("--check", action="store_true")
     args = parser.parse_args()
@@ -206,7 +206,8 @@ def main():
             update(args, json.loads(STATE.read_bytes()))
     elif args.command == "remove":
         with alone():
-            subprocess.run([sys.executable, SETUP, "--remove"], check=True)
+            if subprocess.run([sys.executable, SETUP, "--remove", *["--force"] * args.force]).returncode:
+                sys.exit(1)  # setup has already said why
     elif args.command == "auto":
         systemctl("enable" if args.mode == "on" else "disable", "--now", TIMER)
     else:

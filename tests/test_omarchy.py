@@ -696,12 +696,17 @@ esac
         self.release(3)
         self.screens["1"] = "busy"
         self.manage("update")
+        with self.assertRaisesRegex(SystemExit, "^1$"):
+            self.manage("remove")
         self.assertEqual(self.state.read_bytes(), before)
         self.assertEqual(self.screens, {"1": "busy"})
         self.assertFalse(self.opened)
         self.screens.clear()
         self.manage("update")
         self.assertIn("omarchy.3", self.manage("status"))
+        self.screens["1"] = "busy"
+        self.manage("remove", "--force")
+        self.assertFalse(self.state.exists())
 
     def test_failed_check_or_screen_capture_restores_old_files_and_service(self):
         self.release_fixture()

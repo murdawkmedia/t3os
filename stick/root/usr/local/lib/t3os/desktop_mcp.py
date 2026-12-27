@@ -556,6 +556,11 @@ def wait(seconds: float = 1.0) -> str:
 if OMARCHY:
     TOOLS["screenshot"][1]["description"] = "Take a 1440x900 screenshot. Click a window to focus it before typing."
     TOOLS["open_url"][1]["description"] = "Open a URL in this screen's private Chromium profile."
+    TOOLS["launch"][1]["description"] = (
+        'Start a GUI program on this screen. Examples: "libreoffice", an AppImage path, "pnpm dev:desktop". '
+        "It runs in a login shell in your working directory. This tool does not wait for it, so take a screenshot. "
+        "If no window opens, read the output with the command in the reply. Programs that only "
+        "support Wayland, such as foot, cannot open here.")
 
 
 # ------------------------------------------------------------------ MCP over stdio

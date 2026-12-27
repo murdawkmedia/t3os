@@ -6,21 +6,32 @@ touching your desktop. This is an add-on: it does not replace your system or
 erase anything. It is not the full [t3os](https://github.com/pingdotgg/t3os),
 which installs Ubuntu on a spare PC.
 
-Run as your normal user on Arch Linux with a running systemd user manager.
+## Install
+
+Run this in a terminal as your normal user:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/murdawkmedia/t3os/omarchy/omarchy/install | bash
 ```
 
-The installer checks the latest fork release against its SHA-256. It asks before
-using sudo to install missing Arch packages. Everything else runs as you.
-It installs tools under `~/.local`, sets up user services and adds desktop tools
-and Bash hooks to Claude Code and Codex. Codex automatically approves desktop
-calls. Setup turns off shell snapshots so they cannot restore the login display.
-Restart your agent sessions. Put `~/.local/bin` on your PATH if needed.
+It asks before it installs missing Arch packages with sudo, and asks whether you
+want automatic updates. Then restart your agent sessions and try:
 
-Screens keep agents from colliding. They all run as you and provide no security
-boundary. This unofficial port uses the same [MIT license](../LICENSE) as t3os.
+> Open example.com on your private screen and show me a screenshot.
+
+What the installer does:
+
+- It downloads the latest release of this port and compares its SHA-256.
+- It puts tools in `~/.local` and starts a user service for the screens.
+- It adds the desktop tools and a Bash hook to Claude Code and Codex. Codex may
+  use the desktop tools without asking you each time.
+- It turns off Codex's shell snapshots. They would point agents back at your own desktop.
+
+Other Arch systems work too if systemd runs for your user. There you may need to
+add `~/.local/bin` to your PATH.
+
+Screens stop agents from getting in each other's way. They are not a security
+wall: everything still runs as you. This port has the same [MIT license](../LICENSE) as t3os.
 
 ## Update
 
@@ -30,68 +41,88 @@ t3os-omarchy update --check
 t3os-omarchy update
 ```
 
-Live screens postpone the update. After checking the checksum,
-the updater installs the release, checks the setup, takes a picture of a new
-screen and closes it. A failed check restores the old installation. The updater
-keeps one previous version.
+An update waits while any screen is in use. It checks the download, installs it
+and takes a picture of a new screen. If anything fails, the old version comes back.
 
-## Automatic updates
-
-The installer asks whether to enable a daily user timer. It starts off.
-Use `t3os-omarchy auto on` or `t3os-omarchy auto off` to change it.
-For unattended installation, pipe to `bash -s -- --yes`. This accepts package
-installation and leaves the timer setting alone.
+Turn daily automatic updates on or off with `t3os-omarchy auto on` or
+`t3os-omarchy auto off`.
 
 ## Remove
 
-Close your screens, then run `t3os-omarchy remove`. Removal keeps later edits
-and timestamped settings backups under `~/.local/share/t3os/backups`. Keep
-these private and in place until removal. Packages stay installed.
+```sh
+t3os-omarchy remove
+```
 
-## Limits
+End your agent sessions first. A screen waits 30 minutes for its session to come
+back, and removal stops while one is open. Add `--force` to close the screens now.
 
-| RAM | Screens | Each | Total |
+Your own agent settings stay, including later changes. The packages stay too, and
+so do backups of your settings in `~/.local/share/t3os/backups`. Those can hold
+private data. Delete them when you no longer need them.
+
+## How many screens
+
+Each agent session that uses a screen gets its own. The number depends on memory:
+
+| RAM | Screens | Each | All together |
 | --- | ---: | ---: | ---: |
 | Under 7 GiB | 1 | 1G | 1G |
 | 7 to under 14 GiB | 2 | 2G | 4G |
 | 14 GiB or more | 4 | 3G | 6G |
 
-To choose limits, end the install command with `| bash -s -- --screens 2 --memory 1536M`.
-From a checkout use `omarchy/setup --screens 2 --memory 1536M`. Choose 1 to 40
-screens and a per-screen size in M or G. The total allows two full screens
-or one if you chose one. Reinstalls and updates keep these choices.
+So a computer with 4 GB lets one agent at a time use a screen. To choose for
+yourself, end the install command with:
 
-Each screen has 512 MiB swap and 1,024 tasks. Together they have CPU weight 20.
-Use the desktop `launch` tool to run programs inside the slice. Shell commands
-stay in the calling agent's slice.
+```sh
+| bash -s -- --screens 2 --memory 1536M
+```
 
-Up to three disconnected screens wait 30 minutes for their sessions to resume.
-They count toward the limit. At capacity, a new session closes the oldest
-waiting screen first. Otherwise it can take the screen that has gone longest
-without a desktop tool call, after at least ten minutes. Shell commands do
-not reset that timer. If no screen qualifies, the request fails.
+You can choose 1 to 40 screens. All screens together can use as much as two full
+ones. Updates keep your choice.
 
-## How releases are chosen
+When all screens are taken, a new session gets the oldest screen that is waiting
+for a closed session. If there is none, it gets the one that has been idle longest,
+after at least ten minutes. Otherwise the agent is told that no screen is free.
 
-Every six hours the fork checks the latest stable t3os release. After 24 hours it
-merges that tag into the port, keeping the fork's workflows. A conflict or
-failed Ubuntu or Arch test stops publication. A release such as
-`v0.0.8-omarchy.2` is the second port release for that upstream version.
+## Watch an agent work
 
-## Use a screen
+```sh
+t3os-space list
+t3os-space view 1
+```
 
-Ask the agent to call `screen_info` before launching a GUI app. Use `open_url`
-for a fresh Chromium profile that disappears with the screen. The desktop tools
-tile windows when listing or capturing them. Click a window before typing.
+The second command shares screen 1 until you press Ctrl+C or close the viewer. Open
+`127.0.0.1:5911` in a VNC viewer, for example `vncviewer 127.0.0.1:5911` from the
+`tigervnc` package. From another computer, first run the SSH command it prints.
+You can watch but not click. There is no password, so other users of this computer
+can watch too while you share.
 
-## Watch
+## Tips for agents
 
-Run `t3os-space list`, then `t3os-space view 1` for screen 1. On your computer,
-run the printed SSH command with your login and host, then open the printed
-address in a VNC viewer. Only viewing starts a listener. It is read-only and
-bound to 127.0.0.1 without a password, so other local users can watch too.
-Disconnect the viewer or press Ctrl+C to stop sharing.
+Call `screen_info` before you start an app from the shell. Prefer `launch` and
+`open_url`: programs started there count toward the screen's memory limit. Shell
+commands do not. Programs that only support Wayland cannot open on these screens.
+Each screen has its own browser profile, which is deleted with the screen.
 
-`t3os-doctor --json` also checks features of the full Ubuntu system. To record
-an intentional exception, put a map such as `{"screen.vnc":"On demand only"}`
-in `~/.config/t3os/accepted.json`. Shared reports omit reasons.
+## Install without questions
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/murdawkmedia/t3os/omarchy/omarchy/install | bash -s -- --yes
+```
+
+This accepts the packages and leaves automatic updates as they are, off at first.
+
+## New versions
+
+Every six hours GitHub looks for a new official t3os release. When it is 24 hours
+old, it is merged into this port, tested on Ubuntu and Arch, and published. If a
+test fails, nothing is published. `v0.0.8-omarchy.2` is the second version of this
+port based on t3os v0.0.8.
+
+## Health check
+
+`t3os-doctor` is made for a PC that only agents use. On a normal Omarchy computer
+many of its lines say FAIL, for example about disk encryption and Tailscale. That does
+not mean the screens are broken: `t3os-omarchy status` tells you about those. To accept
+a line on purpose, put a map such as `{"screen.vnc":"On demand only"}` in
+`~/.config/t3os/accepted.json`.

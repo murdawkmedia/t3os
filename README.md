@@ -1,3 +1,5 @@
+**On Omarchy? Use [omarchy/README.md](omarchy/README.md) instead. The rest of this page is about the full t3os, which erases a PC.**
+
 <img src="docs/header.svg" alt="t3os" width="100%">
 
 > [!WARNING]

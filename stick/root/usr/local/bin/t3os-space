@@ -623,8 +623,8 @@ def main() -> None:
             if str(n) not in live():
                 sys.exit(f"no live space {n}")
             p = port(n)
-            print(f"On your computer run: ssh -N -L {p}:127.0.0.1:{p} USER@HOST\n"
-                  f"Open vnc://127.0.0.1:{p} (view only). Ctrl+C stops sharing.", flush=True)
+            print(f"Open 127.0.0.1:{p} in a VNC viewer on this computer (view only). Ctrl+C stops sharing.\n"
+                  f"From another computer, first run there: ssh -N -L {p}:127.0.0.1:{p} USER@HOST", flush=True)
             # -no6 alone can still leave libvncserver listening on [::1]:5900.
             os.execvp("x11vnc", ["x11vnc", "-norc", "-display", display(n), "-viewonly", "-once",
                                  "-nopw", "-listen", "127.0.0.1", "-rfbport", str(p),
@@ -658,7 +658,10 @@ def main() -> None:
             except KeyboardInterrupt:
                 sys.exit(130)
     else:
-        print(__doc__.split("\n\n")[-1], file=sys.stderr)
+        print("  t3os-space list      screens in use: number, display, VNC port, label\n"
+              "  t3os-space view N    share screen N, view only, until Ctrl+C\n"
+              "  t3os-space hold      open a screen and keep it until Ctrl+C (testing)"
+              if OMARCHY else __doc__.split("\n\n")[-1], file=sys.stderr)
         sys.exit(2)
 
 

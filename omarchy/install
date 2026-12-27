@@ -56,7 +56,8 @@ fi
 ./setup "${options[@]}"
 if ! "$yes"; then
   read -r -p "Enable automatic daily updates? [y/N] " answer </dev/tty || true
-  if [[ $answer == [yY] ]]; then "$HOME/.local/bin/t3os-omarchy" auto on; fi
+  if [[ $answer == [yY] ]]; then auto=on; else auto=off; fi
+  "$HOME/.local/bin/t3os-omarchy" auto "$auto"
 fi
-echo "Restart your agent sessions. Run ~/.local/bin/t3os-omarchy status to check."
+echo "Restart your agent sessions. Then ask one: open example.com on your private screen and show me a screenshot."
 }

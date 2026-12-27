@@ -292,7 +292,7 @@ def main():
         return
     if not args.force and active != "inactive":
         if active != "active" or subprocess.check_output([BIN / "t3os-space", "list"], timeout=5):
-            sys.exit("Screens are live or cannot be checked. Close them first or use --force.")
+            sys.exit("Screens are in use or cannot be checked. End their agent sessions and wait 30 minutes, or use --force.")
     restart = changes or state.get("limits") != chosen
     if not state:
         state = {"backup": first.name, "originals": [p.name for p, data in settings.items() if data is not None]}
@@ -312,6 +312,7 @@ def main():
             systemctl("disable", "--now", TIMER)
         (DATA / "previous.zip").unlink(missing_ok=True)
         (DATA / "update.lock").unlink(missing_ok=True)
+        (HOME / f".local/share/systemd/timers/stamp-{TIMER}").unlink(missing_ok=True)
     elif restart and active != "inactive":
         systemctl("stop", SERVICE)
     for path, (raw, new) in changes.items():
