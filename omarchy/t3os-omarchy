@@ -215,7 +215,7 @@ def main():
         print(state.get("version", "Local install"))
         print("{screens} screens, {memory} each, {total} total".format(**state["limits"]))
         print("Screens:", systemctl("show", SERVICE, "-p", "ActiveState", "--value"))
-        print("Daily timer:", systemctl("show", TIMER, "-p", "UnitFileState", "--value"))
+        print("Automatic updates:", systemctl("show", TIMER, "-p", "UnitFileState", "--value"))
 
 
 if __name__ == "__main__":

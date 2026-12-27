@@ -55,7 +55,7 @@ if (( ${#missing[@]} )); then
 fi
 ./setup "${options[@]}"
 if ! "$yes"; then
-  read -r -p "Enable automatic daily updates? [y/N] " answer </dev/tty || true
+  read -r -p "Update automatically? [y/N] " answer </dev/tty || true
   if [[ $answer == [yY] ]]; then auto=on; else auto=off; fi
   "$HOME/.local/bin/t3os-omarchy" auto "$auto"
 fi

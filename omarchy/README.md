@@ -44,8 +44,9 @@ t3os-omarchy update
 An update waits while any screen is in use. It checks the download, installs it
 and takes a picture of a new screen. If anything fails, the old version comes back.
 
-Turn daily automatic updates on or off with `t3os-omarchy auto on` or
-`t3os-omarchy auto off`.
+Turn automatic updates on or off with `t3os-omarchy auto on` or
+`t3os-omarchy auto off`. They check every hour, because agents can keep a screen
+for up to an hour after they finish.
 
 ## Remove
 

@@ -1,9 +1,9 @@
 [Unit]
-Description=Check for Omarchy screen updates daily
+Description=Check for Omarchy screen updates every hour
 
 [Timer]
-OnCalendar=daily
-RandomizedDelaySec=1h
+OnCalendar=hourly
+RandomizedDelaySec=30min
 Persistent=true
 
 [Install]
