@@ -1,0 +1,68 @@
+name: Omarchy release
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+permissions: {}
+concurrency: omarchy-release
+
+jobs:
+  test:
+    if: github.ref == 'refs/heads/omarchy'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      tree: ${{ steps.prepare.outputs.tree }}
+      tag: ${{ steps.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: prepare
+        name: Merge the latest stable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name github-actions
+          git config user.email ''
+          omarchy/release ${{ github.event_name == 'workflow_dispatch' && '--manual' || '' }}
+      - name: Ubuntu suite
+        if: steps.prepare.outputs.tree
+        run: |
+          sudo sysctl -qw kernel.apparmor_restrict_unprivileged_userns=0
+          command -v nft || { sudo apt-get update -q && sudo apt-get install -yq nftables; }
+          python3 -m unittest discover tests
+      - name: Arch screens with X11
+        if: steps.prepare.outputs.tree
+        run: |
+          docker run --init --rm -v "$PWD:/src:ro" -w /src archlinux:base bash -ec '
+            pacman -Syu --needed --noconfirm python git xorg-server-xvfb x11vnc xdotool imagemagick xorg-xprop xorg-xdpyinfo
+            install -dm1777 /tmp/.X11-unix
+            setpriv --reuid=nobody --regid=nobody --clear-groups python3 -m unittest discover tests -p test_omarchy.py'
+      - if: failure()
+        run: echo "Merge or tests failed. Nothing was published. See the failing step above." >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    needs: test
+    if: needs.test.outputs.tree
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      # Run only the fork's original script. Rebuild the tree as Git objects
+      # and compare its ID without checking out or executing upstream files.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - env:
+          TREE: ${{ needs.test.outputs.tree }}
+          TAG: ${{ needs.test.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name github-actions
+          git config user.email ''
+          omarchy/release ${{ github.event_name == 'workflow_dispatch' && '--manual' || '' }} --publish "$TREE" "$TAG"

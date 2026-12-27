@@ -1,0 +1,11 @@
+/usr/bin/python3 python
+systemctl systemd
+systemd-run systemd
+Xvfb xorg-server-xvfb
+x11vnc x11vnc
+xdotool xdotool
+import imagemagick
+xprop xorg-xprop
+xdpyinfo xorg-xdpyinfo
+chromium chromium
+bash bash

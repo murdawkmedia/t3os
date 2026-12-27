@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# Bash must read the whole block before running any of it, even over a pipe.
+{
+set -euo pipefail
+(( EUID != 0 )) || { echo "Run as your normal user." >&2; exit 1; }
+if [[ ! -f /etc/arch-release ]] || ! command -v pacman >/dev/null; then
+  echo "Arch Linux required." >&2
+  exit 1
+fi
+
+yes=false
+options=()
+while (( $# )); do
+  case $1 in
+    --yes) yes=true; shift ;;
+    --screens|--memory) options+=("$1" "${2:?Value required}"); shift 2 ;;
+    *) echo "Usage: install [--yes] [--screens N] [--memory SIZE]" >&2; exit 1 ;;
+  esac
+done
+
+if ! "$yes" && ! { : </dev/tty; } 2>/dev/null; then
+  echo "No terminal to ask in. To accept everything, end the command with: | bash -s -- --yes" >&2
+  exit 1
+fi
+
+echo "Download and verify the latest unofficial Omarchy release."
+echo "Install user tools, enable the screen service and configure Claude Code and Codex."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+cd "$tmp"
+repo=murdawkmedia/t3os
+asset=t3os-omarchy.tar.gz
+url="https://github.com/$repo/releases/latest/download/$asset"
+curl -fsSL "$url" -o "$asset"
+curl -fsSL "$url.sha256" -o "$asset.sha256"
+sum=$(sha256sum "$asset")
+[[ -n $sum && $sum == "$(cat "$asset.sha256")" ]] || { echo "Bad release checksum." >&2; exit 1; }
+tar -xzf "$asset"
+roots=(v*-omarchy.*/omarchy)
+(( ${#roots[@]} == 1 )) || exit 1
+cd "${roots[0]}"
+
+missing=()
+while read -r program package; do
+  command -v "$program" >/dev/null || missing+=("$package")
+done < packages
+if (( ${#missing[@]} )); then
+  echo "Missing packages: ${missing[*]}"
+  if ! "$yes"; then
+    read -r -p "Install these packages with sudo pacman? [y/N] " answer </dev/tty
+    [[ $answer == [yY] ]] || exit 1
+  fi
+  sudo pacman -S --needed --noconfirm "${missing[@]}" ||
+    { echo "Could not install the packages. Update your system, then run this again." >&2; exit 1; }
+fi
+./setup "${options[@]}"
+if ! "$yes"; then
+  read -r -p "Enable automatic daily updates? [y/N] " answer </dev/tty || true
+  if [[ $answer == [yY] ]]; then "$HOME/.local/bin/t3os-omarchy" auto on; fi
+fi
+echo "Restart your agent sessions. Run ~/.local/bin/t3os-omarchy status to check."
+}

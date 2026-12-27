@@ -1,0 +1,6 @@
+[Unit]
+Description=Update Omarchy agent screens
+
+[Service]
+Type=oneshot
+ExecStart="%h/.local/bin/t3os-omarchy" update

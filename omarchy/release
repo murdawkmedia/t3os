@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""Prepare an import in a disposable checkout, or publish the same tested tree."""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+UPSTREAM = "https://github.com/pingdotgg/t3os"
+LATEST = "https://api.github.com/repos/pingdotgg/t3os/releases/latest"
+WORKFLOWS = ".github/workflows"
+
+
+def git(*args, **kwargs):
+    return subprocess.check_output(["git", *args], text=True, **kwargs).strip()
+
+
+def version(tag):
+    if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
+        sys.exit(f"Invalid upstream tag: {tag}")
+    return tuple(map(int, tag[1:].split(".")))
+
+
+def merge(base, incoming):
+    # Make upstream's workflow changes disappear before conflict detection.
+    with tempfile.TemporaryDirectory() as tmp:
+        env = dict(os.environ, GIT_INDEX_FILE=f"{tmp}/index")
+        git("read-tree", incoming, env=env)
+        git("restore", "--staged", f"--source={base}", "--", WORKFLOWS, env=env)
+        theirs = git("commit-tree", git("write-tree", env=env), "-m", "Upstream without workflow changes")
+    result = subprocess.run(["git", "merge-tree", "--write-tree", f"--merge-base={base}", "HEAD", theirs],
+                            capture_output=True, text=True)
+    if result.returncode:
+        sys.exit(f"Cannot import upstream. Resolve merge conflicts first.\n{result.stdout}{result.stderr}")
+    tree = result.stdout.splitlines()[0]
+    git("diff", "--exit-code", "HEAD", tree, "--", WORKFLOWS)
+    return tree
+
+
+def plan(manual):
+    last = git("log", "--first-parent", "-1", "--grep=^Upstream-Tag: ",
+               "--format=%(trailers:key=Upstream-Tag,valueonly)") or "v0.0.8"
+    token = os.environ.get("GH_TOKEN")  # runners share an address, and GitHub limits requests without a token
+    request = urllib.request.Request(LATEST, headers={"Authorization": f"Bearer {token}"} if token else {})
+    with urllib.request.urlopen(request, timeout=30) as response:
+        release = json.load(response)
+    tag = release["tag_name"]
+    age = datetime.now(timezone.utc) - datetime.fromisoformat(release["published_at"].replace("Z", "+00:00"))
+    stable = not release["draft"] and not release["prerelease"] and age >= timedelta(days=1)
+    if stable and version(tag) > version(last):
+        # Previous imports have only one parent, so their upstream tags may be absent.
+        git("fetch", "--no-tags", UPSTREAM, f"+refs/tags/{last}:refs/import/base",
+            f"+refs/tags/{tag}:refs/import/latest")
+        if git("diff", "--name-only", "refs/import/base", "refs/import/latest", "--", WORKFLOWS):
+            print("::warning::Upstream changed its workflows. This port keeps its own.")
+        tree = merge("refs/import/base", "refs/import/latest")
+    elif manual:
+        tag, tree = last, git("rev-parse", "HEAD^{tree}")
+    else:
+        return
+    tags = git("tag", "--list", f"{tag}-omarchy.*").splitlines()
+    number = max((int(t.rsplit(".", 1)[1]) for t in tags if t.rsplit(".", 1)[1].isdigit()), default=0) + 1
+    return tree, f"{tag}-omarchy.{number}", tag if tag != last else None
+
+
+def publish(tree, tag, upstream):
+    head = git("rev-parse", "HEAD")
+    if upstream:
+        head = git("commit-tree", tree, "-p", head, "-m", f"Import {upstream}\n\nUpstream-Tag: {upstream}")
+    asset = Path("t3os-omarchy.tar.gz")
+    git("archive", "--format=tar.gz", f"--prefix={tag}/", f"--output={asset}", tree,
+        "LICENSE", "omarchy", "bin/t3os-doctor", "stick/root/usr/local")
+    checksum = Path(f"{asset}.sha256")
+    checksum.write_text(f"{hashlib.sha256(asset.read_bytes()).hexdigest()}  {asset}\n")
+    git("push", "--atomic", "origin", f"{head}:refs/heads/omarchy", f"{head}:refs/tags/{tag}")
+    subprocess.run(["gh", "release", "create", tag, "--verify-tag", "--latest", "--title", tag,
+                    "--notes", f"Unofficial Omarchy port of t3os {tag.split('-')[0]}.", asset, checksum], check=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--manual", action="store_true")
+    parser.add_argument("--publish", nargs=2, metavar=("TREE", "TAG"))
+    args = parser.parse_args()
+    choice = plan(args.manual)
+    if args.publish:
+        if not choice or list(choice[:2]) != args.publish:
+            sys.exit("Release changed since testing. Run again.")
+        publish(*choice)
+    elif choice:
+        tree, tag, _ = choice
+        print(f"Testing {tag} ({tree})")
+        with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+            print(f"tree={tree}\ntag={tag}", file=output)
+        git("read-tree", "-m", "-u", "HEAD", tree)
+    else:
+        print("No eligible upstream release.")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,224 @@
+#!/usr/bin/python3
+"""Manage this user's Omarchy screens."""
+
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import io
+import json
+import os
+import re
+import runpy
+import shutil
+import signal
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.request
+import zipfile
+from pathlib import Path
+
+HOME = Path.home()
+DATA = HOME / ".local/share/t3os"
+SETUP = DATA / "setup"
+setup = runpy.run_path(str(SETUP))
+systemctl = setup["systemctl"]
+SERVICE, TIMER, STATE = setup["SERVICE"], setup["TIMER"], setup["STATE"]
+REPO = "murdawkmedia/t3os"
+ASSET = "t3os-omarchy.tar.gz"
+
+
+def version(tag):
+    match = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)-omarchy\.(\d+)", tag)
+    if not match:
+        sys.exit(f"Unexpected release tag: {tag}")
+    return tuple(map(int, match.groups()))
+
+
+def fetch(url):
+    with urllib.request.urlopen(url, timeout=30) as response:
+        return response.read()
+
+
+def download(folder, tag):
+    url = f"https://github.com/{REPO}/releases/download/{tag}/{ASSET}"
+    expected = fetch(url + ".sha256").decode().split()
+    data = fetch(url)
+    if expected != [hashlib.sha256(data).hexdigest(), ASSET]:
+        sys.exit("Release checksum failed.")
+    with tarfile.open(fileobj=io.BytesIO(data)) as bundle:
+        bundle.extractall(folder, filter="data")
+    return folder / tag / "omarchy/setup"
+
+
+def screen_test():
+    os.environ["T3OS_OMARCHY"] = "1"
+    space = runpy.run_path(str(DATA / "t3os-space"))
+    # A simple systemd service may still be opening its socket.
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            conn = space["connect"]()
+            break
+        except (FileNotFoundError, ConnectionRefusedError, SystemExit):
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.1)
+    with conn:
+        conn.settimeout(20)
+        reply = space["request"](conn, {"op": "create", "label": "update test"})
+        if "error" in reply:
+            raise RuntimeError(reply["error"])
+        png = subprocess.check_output(["import", "-display", reply["display"], "-window", "root", "png:-"],
+                                      timeout=10)
+        if not png.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise RuntimeError("Screen capture failed.")
+    # A screen without a session key is destroyed on disconnect.
+    deadline = time.monotonic() + 10
+    while str(reply["n"]) in space["live"]():
+        if time.monotonic() >= deadline:
+            raise RuntimeError("Test screen did not close.")
+        time.sleep(0.1)
+
+
+def snapshot(path, state):
+    path.touch(mode=0o600, exist_ok=False)
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+        for file in [STATE, setup["CLAUDE"], setup["SETTINGS"], setup["CODEX"],
+                     *(HOME / name for name in state["files"])]:
+            raw = setup["read"](file)
+            if raw is not None:
+                entry = zipfile.ZipInfo.from_file(file, str(file.relative_to(HOME)))
+                archive.writestr(entry, raw, compress_type=zipfile.ZIP_DEFLATED)
+
+
+def restore(path, started):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    # A broken release may have no unit to stop.
+    subprocess.run(["systemctl", "--user", "stop", SERVICE], stderr=subprocess.DEVNULL)
+    with zipfile.ZipFile(path) as archive:
+        # Even a partially applied setup records both manifests before writing.
+        try:
+            files = set(json.loads(STATE.read_bytes())["files"])
+        except (FileNotFoundError, ValueError, KeyError):
+            files = set()
+        # Running agents also write to these. Setup backs up the ones it is about to change.
+        settings = {str(setup[key].relative_to(HOME)) for key in ("CLAUDE", "SETTINGS", "CODEX")}
+        kept = {name for name in settings if not any(
+            p.stat().st_mtime_ns >= started for p in DATA.glob(f"backups/*/{Path(name).name}"))}
+        files |= settings - kept
+        for name in files.difference(archive.namelist()):
+            (HOME / name).unlink(missing_ok=True)
+        for entry in archive.infolist():
+            if entry.filename in kept:
+                continue
+            setup["write"](HOME / entry.filename, archive.read(entry), entry.external_attr >> 16 & 0o777)
+    systemctl("daemon-reload")
+    systemctl("start", SERVICE)
+
+
+@contextlib.contextmanager
+def alone():
+    """Allows one update or removal at a time. Both leave this folder in place."""
+    folder = os.open(DATA, os.O_RDONLY)
+    try:
+        fcntl.flock(folder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(folder)
+        sys.exit("Another update or removal is running.")
+    # So that a logout also restores the old version.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    try:
+        yield
+    finally:
+        os.close(folder)
+
+
+def busy(state):
+    if systemctl("show", SERVICE, "-p", "ActiveState", "--value") != "active":
+        if state.get("start"):
+            return False  # an interrupted update stopped it
+        sys.exit("Screen service is not running.")
+    if subprocess.check_output([setup["BIN"] / "t3os-space", "list"], timeout=5):
+        print("Screens are live. Update deferred.")
+        return True
+    return False
+
+
+def update(args, state):
+    if not args.check and busy(state):
+        return
+    release = json.loads(fetch(f"https://api.github.com/repos/{REPO}/releases/latest"))
+    tag = release["tag_name"]
+    if release["prerelease"] or release["draft"]:
+        sys.exit("Expected a published stable release.")
+    current = state.get("version")
+    latest = version(tag)
+    if current and latest <= version(current):
+        print(f"Already up to date ({current}).")
+        return
+    if args.check:
+        print(f"Available: {tag}")
+        return
+    with tempfile.TemporaryDirectory(dir=DATA) as tmp:
+        candidate = download(Path(tmp), tag)
+        with (DATA / "update.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            original = STATE.read_bytes()
+            if busy(state) or json.loads(original) != state:
+                return
+            previous = DATA / "previous.zip"
+            snapshot(Path(tmp) / previous.name, state)
+            (Path(tmp) / previous.name).replace(previous)
+            started = previous.stat().st_mtime_ns
+            try:
+                subprocess.run([sys.executable, candidate], check=True, timeout=120)
+                subprocess.run([sys.executable, candidate, "--check"], check=True, timeout=30)
+                if json.loads(STATE.read_bytes()).get("version") != tag:
+                    raise RuntimeError("Setup did not install the requested release.")
+                screen_test()
+            except BaseException:
+                shutil.rmtree(candidate.parents[1], ignore_errors=True)  # makes room if the disk is full
+                if setup["read"](STATE) != original:
+                    try:
+                        restore(previous, started)
+                    except BaseException:
+                        print(f"Could not restore the previous files. They are in {previous}", file=sys.stderr)
+                        raise
+                print("Update failed. Kept the previous installation.", file=sys.stderr)
+                raise
+    print(f"Updated to {tag}.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("status")
+    commands.add_parser("remove")
+    commands.add_parser("auto").add_argument("mode", choices=["on", "off"])
+    commands.add_parser("update").add_argument("--check", action="store_true")
+    args = parser.parse_args()
+    if args.command == "update":
+        with alone():
+            update(args, json.loads(STATE.read_bytes()))
+    elif args.command == "remove":
+        with alone():
+            subprocess.run([sys.executable, SETUP, "--remove"], check=True)
+    elif args.command == "auto":
+        systemctl("enable" if args.mode == "on" else "disable", "--now", TIMER)
+    else:
+        state = json.loads(STATE.read_bytes())
+        print(state.get("version", "Local install"))
+        print("{screens} screens, {memory} each, {total} total".format(**state["limits"]))
+        print("Screens:", systemctl("show", SERVICE, "-p", "ActiveState", "--value"))
+        print("Daily timer:", systemctl("show", TIMER, "-p", "UnitFileState", "--value"))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError, tarfile.TarError) as error:
+        sys.exit(str(error))

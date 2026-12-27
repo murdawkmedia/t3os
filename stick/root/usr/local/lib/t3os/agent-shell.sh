@@ -12,7 +12,8 @@ esac
 if [[ $_t3os_key =~ ^[a-zA-Z0-9-]{1,64}$ ]]; then
   # A graphical login can also pass the local Wayland session to an agent.
   if [[ ${T3OS_OMARCHY:-} == 1 ]]; then
-    unset WAYLAND_DISPLAY
+    unset WAYLAND_DISPLAY GDK_BACKEND GDK_SCALE
+    unset MOZ_ENABLE_WAYLAND OZONE_PLATFORM ELECTRON_OZONE_PLATFORM_HINT QT_QPA_PLATFORM XDG_SESSION_TYPE
     if [[ ${DISPLAY:-} =~ ^:[0-9](\.0)?$ ]]; then
       unset DISPLAY
     fi

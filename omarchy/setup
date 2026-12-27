@@ -25,6 +25,7 @@ DATA = HOME / ".local/share/t3os"
 BIN = HOME / ".local/bin"
 UNITS = HOME / ".config/systemd/user"
 SERVICE = "t3os-spaced.service"
+TIMER = "t3os-omarchy.timer"
 STATE = DATA / "install.json"
 CLAUDE = HOME / ".claude.json"
 SETTINGS = HOME / ".claude/settings.json"
@@ -43,7 +44,20 @@ TABLES = {
 }
 
 
-def files():
+def limits(saved, screens, memory):
+    if not saved:
+        ram = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") / 2**30
+        count, size = (4, "3G") if ram >= 14 else (2, "2G") if ram >= 7 else (1, "1G")
+        saved = {"screens": count, "memory": size}
+    count = saved["screens"] if screens is None else screens
+    size = saved["memory"] if memory is None else memory
+    if not 1 <= count <= 40 or not re.fullmatch(r"[1-9][0-9]*[MG]", size):
+        sys.exit("Use --screens 1 to 40 and --memory in M or G, e.g. 1536M or 3G.")
+    total = int(size[:-1]) * min(count, 2)
+    return {"screens": count, "memory": size, "total": f"{total}{size[-1]}"}
+
+
+def files(limits):
     yield BIN / "t3os-space", b'''#!/bin/sh
 export T3OS_OMARCHY=1
 exec /usr/bin/python3 "$HOME/.local/share/t3os/t3os-space" "$@"
@@ -54,7 +68,11 @@ exec /usr/bin/python3 "$HOME/.local/share/t3os/t3os-space" "$@"
         yield DATA / name, (LOCAL / "lib/t3os" / name).read_bytes()
     for p in (HERE / "systemd").rglob("*"):
         if p.is_file():
-            yield UNITS / p.relative_to(HERE / "systemd"), p.read_bytes()
+            data = p.read_bytes().replace(b"@MEMORY@", limits["memory"].encode())
+            yield UNITS / p.relative_to(HERE / "systemd"), data.replace(b"@TOTAL@", limits["total"].encode())
+    # Last, so that they can still finish an interrupted removal.
+    yield BIN / "t3os-omarchy", (HERE / "t3os-omarchy").read_bytes()
+    yield DATA / "setup", (HERE / "setup").read_bytes()
 
 
 def read(path):
@@ -210,12 +228,13 @@ def main():
     action.add_argument("--check", action="store_true", help="check prerequisites and settings without writing")
     action.add_argument("--remove", action="store_true")
     parser.add_argument("--force", action="store_true", help="allow closing live screens")
+    parser.add_argument("--screens", type=int)
+    parser.add_argument("--memory")
     args = parser.parse_args()
     packages = {"systemctl": "systemd"}
     if not args.remove:
-        packages.update({"systemd-run": "systemd", "Xvfb": "xorg-server-xvfb", "x11vnc": "x11vnc",
-                         "xdotool": "xdotool", "import": "imagemagick", "xprop": "xorg-xprop",
-                         "xdpyinfo": "xorg-xdpyinfo", "chromium": "chromium", "bash": "bash"})
+        packages.update(line.split() for line in (HERE / "packages").read_text().splitlines())
+        del packages["/usr/bin/python3"]  # already running under the required interpreter
     missing = [f"{cmd} (Arch package {pkg})" for cmd, pkg in packages.items() if not shutil.which(cmd)]
     if missing:
         sys.exit("Missing: " + ", ".join(missing))
@@ -223,6 +242,7 @@ def main():
     state = {} if record is None else json.loads(record)
     if args.remove and not state:
         return
+    chosen = limits(state.get("limits"), args.screens, args.memory)
     changes = {}
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     backup = DATA / "backups" / stamp
@@ -245,20 +265,25 @@ def main():
         if new != raw:
             changes[path] = (raw, new)
     hashes, both = {}, {}
-    for path, data in files():
+    shipped = {} if args.remove else dict(files(chosen))
+    # Include obsolete files in the transaction until their removal succeeds.
+    for name in state.get("files", {}):
+        shipped.setdefault(HOME / name, None)
+    for path, data in shipped.items():
         raw = read(path)
         name = str(path.relative_to(HOME))
         current = None if raw is None else hashlib.sha256(raw).hexdigest()
         if current and current not in state.get("files", {}).get(name, ()):
-            if args.remove:
+            if data is None:
                 print(f"Keeping edited file {path}")
                 continue
             sys.exit(f"File already exists or was edited: {path}")
-        hashes[name] = [hashlib.sha256(data).hexdigest()]
-        both[name] = [current, *hashes[name]] if current else hashes[name]
-        new = None if args.remove else data
-        if raw != new:
-            changes[path] = (raw, new)
+        both[name] = [current] if current else []
+        if data is not None:
+            hashes[name] = [hashlib.sha256(data).hexdigest()]
+            both[name].extend(hashes[name])
+        if raw != data:
+            changes[path] = (raw, data)
     active = systemctl("show", SERVICE, "-p", "ActiveState", "--value")
     if args.check:
         if state and (changes or active != "active"):
@@ -268,8 +293,10 @@ def main():
     if not args.force and active != "inactive":
         if active != "active" or subprocess.check_output([BIN / "t3os-space", "list"], timeout=5):
             sys.exit("Screens are live or cannot be checked. Close them first or use --force.")
+    restart = changes or state.get("limits") != chosen
     if not state:
         state = {"backup": first.name, "originals": [p.name for p, data in settings.items() if data is not None]}
+    state["limits"] = chosen
     for path, raw in settings.items():
         if raw is not None and (record is None or path in changes):
             write(backup / path.name, raw)
@@ -281,7 +308,11 @@ def main():
     if args.remove:
         if (UNITS / SERVICE).exists():  # not after an interrupted run
             systemctl("disable", "--now", SERVICE)
-    elif changes and active != "inactive":
+        if (UNITS / TIMER).exists():
+            systemctl("disable", "--now", TIMER)
+        (DATA / "previous.zip").unlink(missing_ok=True)
+        (DATA / "update.lock").unlink(missing_ok=True)
+    elif restart and active != "inactive":
         systemctl("stop", SERVICE)
     for path, (raw, new) in changes.items():
         if read(path) != raw:
@@ -300,6 +331,8 @@ def main():
             systemctl("enable", "--now", SERVICE)
         elif start:
             systemctl("start", SERVICE)
+        if re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+-omarchy\.[0-9]+", HERE.parent.name):
+            state["version"] = HERE.parent.name  # only now, so that an interrupted update runs again
         write(STATE, json.dumps({**state, "files": hashes, "enabled": True, "start": False}).encode())
     print("Removed." if args.remove else "Installed.")
 

@@ -72,6 +72,8 @@ class FileTests(unittest.TestCase):
                 found = re.findall(r"github(?:usercontent)?\.com[/:](?:repos/)?([\w-]+)/t3os\b", path.read_text(errors="ignore"))
                 if found:
                     owners[str(name)] = set(found)
+        for name in ("omarchy/README.md", ".github/README.md"):  # GitHub shows the second one first
+            self.assertEqual(owners.pop(name), {"murdawkmedia", "pingdotgg"})
         self.assertEqual({name: who for name, who in owners.items() if who != {"pingdotgg"}}, {})
         for name in ("README.md", "bin/t3os-doctor", "stick/root/usr/local/bin/t3os"):
             self.assertIn(name, owners)

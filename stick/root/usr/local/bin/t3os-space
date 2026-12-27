@@ -26,6 +26,7 @@ the file is by-key/<key>.<N>, which agent-shell.sh does not read.
 import contextlib
 import ctypes
 import errno
+import fcntl
 import glob
 import itertools
 import json
@@ -53,6 +54,9 @@ OMARCHY = os.environ.get("T3OS_OMARCHY") == "1"
 SLICE = ("app-" if OMARCHY else "") + "t3os-space-{}.slice"
 MAX = 40  # display numbers, including ones occupied by other programs
 LIMIT = 4 if OMARCHY else MAX
+if OMARCHY:
+    with contextlib.suppress(FileNotFoundError), open(f"{HOME}/.local/share/t3os/install.json") as record:
+        LIMIT = json.load(record).get("limits", {}).get("screens", LIMIT)
 IDLE = 10 * 60
 KEEP = 30 * 60  # seconds that a screen waits for its session to come back
 KEEP_MAX = 3  # screens that can wait at once. Each one can hold a browser
@@ -83,9 +87,12 @@ def in_space(n: int, *argv: str, cwd: str | None = None, unit: str | None = None
     # an app when its first process ends, and `code .` and `app &` go on without that one.
     # On Omarchy, Chromium asks systemd over the session bus for a scope of its own. That would
     # take it out of this slice and its memory limit, so apps here get no session bus.
+    # The Omarchy login also sets Wayland and doubled sizes for its own monitor.
     subprocess.run(["systemd-run", "--user", "--quiet", "--collect", "--expand-environment=no",
                     f"--slice={SLICE.format(n)}",
-                    *(["-p", "UnsetEnvironment=WAYLAND_DISPLAY", "--service-type=exec",
+                    *(["-p", "UnsetEnvironment=WAYLAND_DISPLAY GDK_BACKEND GDK_SCALE MOZ_ENABLE_WAYLAND "
+                       "OZONE_PLATFORM ELECTRON_OZONE_PLATFORM_HINT QT_QPA_PLATFORM XDG_SESSION_TYPE",
+                       "--service-type=exec",
                        "-E", f"CHROME_USER_DATA_DIR={HOME}/.cache/t3os/spaces/{n}/chrome",
                        "-E", "BROWSER=chromium", "-E", "DBUS_SESSION_BUS_ADDRESS=disabled:"] if OMARCHY else []),
                     "-E", f"DISPLAY={display(n)}",
@@ -351,6 +358,10 @@ class Spaces:
     def create(self, label: str, key: str = "") -> int:
         with self.lock:
             if OMARCHY:
+                # Hold the same mutex as list until the new screen is visible.
+                if label != "update test":
+                    with contextlib.suppress(FileNotFoundError), open(f"{HOME}/.local/share/t3os/update.lock") as lock:
+                        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
                 self.make_room()
             n = next((n for n in self.free if not taken(n)), None)
             if n is None:
@@ -524,7 +535,8 @@ class Session(socketserver.StreamRequestHandler):
                             in_space(n, *req["argv"], cwd=req.get("cwd"), unit=req.get("unit"))
                         reply = {"ok": True}
                     elif req["op"] == "list":
-                        reply = {"spaces": {str(k): v for k, v in sorted(SPACES.live.items())}}
+                        with SPACES.lock if OMARCHY else contextlib.nullcontext():
+                            reply = {"spaces": {str(k): v for k, v in sorted(SPACES.live.items())}}
                     else:
                         reply = {"error": f"bad request {req['op']}"}
                 except Exception as e:  # report to the caller and keep the session
